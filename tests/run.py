@@ -402,12 +402,51 @@ def t_dumbbells(page):
     page.evaluate("closeSheet(); A.go({v:'today'})"); wait(page)
 
 
+def t_workouts(page):
+    """view a programme session, create a random workout from equipment, edit, plan and delete it"""
+    page.evaluate("closeSheet(); S.selDay = null; S.pick = null; A.go({v:'today'})"); wait(page)
+    page.evaluate("A.go({v:'choose'})"); wait(page)
+    page.locator('.pickcard[data-s="s3"]').tap(); wait(page)
+    check("S3 opens with its exercises", page.locator(".wrow").count() > 3)
+    shot(page, "w1-view")
+    page.evaluate("A.back(); S.draft = null; A.newWorkout()"); wait(page)
+    page.locator('[data-a="draftGym"][data-g=""]').tap(); wait(page)
+    page.locator('[data-a="draftRandom"]').tap(); wait(page)
+    ok = page.evaluate("S.draft.items.length > 0 && S.draft.items.every(i => hasEquip(EX(i.ex), {equip: []}))")
+    check("bodyweight-only random workout needs no equipment", ok)
+    page.locator("#wName").fill("Test circuit")
+    page.locator('[data-a="draftSets"][data-i="0"][data-d="1"]').tap(); wait(page)
+    check("sets stepper works and name is kept", page.evaluate("S.draft.items[0].sets") == 4 and page.locator("#wName").input_value() == "Test circuit")
+    page.locator('[data-a="draftAddSheet"]').tap(); wait(page, 500)
+    page.locator("#addSearch").fill("Sled push")
+    page.locator('[data-a="draftAddCustom"]').tap(); wait(page, 500)
+    shot(page, "w2-build")
+    n = page.evaluate("S.draft.items.length")
+    page.locator('[data-a="draftSave"]').tap(); wait(page)
+    check("saved workout opens with every exercise", page.locator(".wrow").count() == n and "Test circuit" in page.locator(".shead").inner_text())
+    sid = page.evaluate("S.viewSid")
+    page.locator('[data-a="planSheet"]').tap(); wait(page, 500)
+    page.locator('[data-a="planTo"][data-d="2030-01-10"]').tap(); wait(page)
+    check("added to a day", page.locator(".hero h2").inner_text().startswith("Test circuit"))
+    shot(page, "w3-today")
+    page.locator('.btn-wrap [data-a="start"]').tap(); wait(page, 500)
+    check("own workout starts", page.evaluate("S.active && S.active.name") == "Test circuit")
+    page.evaluate("S.active = null; save('active'); S.view = 'today'; render()"); wait(page)
+    page.evaluate(f"A.view({{s:'{sid}'}})"); wait(page)
+    page.locator('[data-a="deleteWorkout"]').tap(); wait(page)
+    page.locator('[data-a="deleteWorkout"]').tap(); wait(page)
+    check("deleted workout leaves the list", page.evaluate("myWorkouts().length") == 0)
+    check("a day that used it still opens", page.evaluate(f"!!session('{sid}')"))
+    page.evaluate("A.go({v:'choose'})"); wait(page)
+    shot(page, "w4-choose")
+
+
 def main():
     srv, url = serve()
     with sync_playwright() as p:
         browser = p.webkit.launch()
         ctx, page = open_app(browser, p, url, 8)
-        for t in (t_basics, t_workout, t_calendar, t_roster, t_dumbbells):
+        for t in (t_basics, t_workout, t_calendar, t_roster, t_dumbbells, t_workouts):
             try:
                 t(page)
             except Exception as e:  # keep going so one failure doesn't hide the rest

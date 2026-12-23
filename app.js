@@ -1,10 +1,10 @@
 'use strict';
 /* Train – workout tracker. Data lives in a private GitHub repo; this device keeps a copy and a queue of changes. */
 
-const APP_VERSION = '1.16.0';
+const APP_VERSION = '1.17.0';
 const DEV = /[?&]dev\b/.test(location.search);
 const DEV_BASE = /[?&]dev=fixtures\b/.test(location.search) ? 'tests/fixtures/' : '../train-data/';
-const FILES = ['programme', 'gyms', 'plan', 'coros', 'body', 'schedule', 'roster', 'cardio', 'hrv_manual'];
+const FILES = ['programme', 'gyms', 'plan', 'coros', 'body', 'schedule', 'roster', 'cardio', 'hrv_manual', 'workouts'];
 const DAY = 86400000;
 
 /* ---------- small helpers ---------- */
@@ -70,7 +70,7 @@ const S = {
   active: LS.get('active', null),
   lastSync: LS.get('lastSync', null),
   syncErr: null, syncing: false,
-  view: 'today', pick: null, remember: true, gen: LS.get('gen', null), cal: LS.get('cal', 'week'), progFilter: 'main', editing: null, sheet: null, cache: null,
+  view: 'today', pick: null, remember: true, gen: LS.get('gen', null), cal: LS.get('cal', 'week'), progFilter: 'main', viewSid: null, draft: LS.get('draft', null), editing: null, sheet: null, cache: null,
 };
 function save(...keys) { for (const k of keys) LS.set(k, S[k]); }
 const configured = () => DEV || (S.cfg.owner && S.cfg.repo && S.cfg.token);
@@ -250,7 +250,7 @@ function resolve(sid, item, g) {
   return { ex: lastEx, swapped: item.ex.length > 1, why: 'needs ' + missingFor(EX(lastEx), g).join(', ').toLowerCase() };
 }
 const session = (sid) => { if (S.gen && S.gen.id === sid && S.gen.gymId !== gym().id) generate(S.gen.focus); return sessionRaw(sid); };
-const sessionRaw = (sid) => (sid === 'snack' ? (S.snackShuffle && S.snackShuffle.key === 'snack-' + ymd(today0()) + '-' + gym().id ? S.snackShuffle : dailySnack()) : S.gen && S.gen.id === sid ? S.gen : P().sessions.find((s) => s.id === sid));
+const sessionRaw = (sid) => (sid === 'snack' ? (S.snackShuffle && S.snackShuffle.key === 'snack-' + ymd(today0()) + '-' + gym().id ? S.snackShuffle : dailySnack()) : S.gen && S.gen.id === sid ? S.gen : P().sessions.find((s) => s.id === sid) || mySession(myWorkouts(true).find((w) => w.id === sid)));
 const GEN = {
   full: { name: 'Full body', slots: [['squat', 'glute'], ['hpush'], ['hinge', 'hamstring', 'glute'], ['hpull', 'vpull'], ['core', 'antirot']] },
   upper: { name: 'Upper body', slots: [['hpush'], ['hpull'], ['vpush'], ['vpull', 'reardelt'], ['core', 'antirot']] },
@@ -285,6 +285,36 @@ function generate(focus, rnd) {
   S.lastGen = S.gen = { gymId: g.id, id: 'gen-' + focus, name: focus === 'snack' ? 'Strength snack' : '10-min ' + def.name.toLowerCase(), label: focus === 'snack' ? 'Snack' : 'Quick workout', minutes: def.minutes || 10, quick: true, focus, blocks: [{ key: 'C', circuit: true, items }] };
   LS.set('gen', S.gen);
   return S.gen.id;
+}
+
+/* ---------- your own workouts: workouts.json, written only by the app. Deleted ones are only flagged, so days and logs that point at them still open ---------- */
+const myWorkouts = (all) => ((S.data.workouts && S.data.workouts.workouts) || []).filter((w) => all || !w.deleted);
+const repsFor = (id) => { const t = EX(id).type; return t === 'time' ? { lo: 30, hi: 40 } : t === 'carry' ? { lo: 30, hi: 40 } : { lo: 8, hi: 12 }; };
+const targetText = (id, it) => { const t = EX(id).type, r = it.lo === it.hi ? `${it.lo}` : `${it.lo}–${it.hi}`; return t === 'time' ? `${it.lo} s` : t === 'carry' ? `${it.lo} m` : r; };
+const estMinutes = (items) => Math.max(5, Math.round(items.reduce((n, it) => n + it.sets, 0) * 2.3));
+const letter = (i) => (i < 26 ? String.fromCharCode(65 + i) : 'Z' + (i - 25));
+function mySession(w) {
+  if (!w) return undefined;
+  return { id: w.id, name: w.name, label: 'My workout', minutes: estMinutes(w.items), mine: true,
+    blocks: w.items.map((it, i) => ({ key: letter(i), items: [{ slot: letter(i), ex: [it.ex], sets: it.sets, lo: it.lo, hi: it.hi, target: targetText(it.ex, it) }] })) };
+}
+function saveWorkouts(list) {
+  const f = { updated: new Date().toISOString(), workouts: list };
+  S.data.workouts = f; save('data'); invalidate();
+  enqueue({ kind: 'file', name: 'workouts', data: f });
+}
+/* random exercises that the ticked equipment can do (bodyweight ones always qualify), spread over the focus's movement patterns */
+function randomItems(focus, equip, n) {
+  const all = P().exercises, slots = (GEN[focus] || GEN.full).slots, used = new Set(), out = [];
+  const can = (id) => !used.has(id) && !all[id].power && id !== 'dead_hang' && hasEquip(all[id], { equip });
+  for (let i = 0; i < n; i++) {
+    let pool = Object.keys(all).filter((id) => can(id) && slots[i % slots.length].includes(all[id].pattern));
+    if (!pool.length) pool = Object.keys(all).filter((id) => can(id) && slots.some((pats) => pats.includes(all[id].pattern)));
+    if (!pool.length) break;
+    const id = pool[Math.floor(Math.random() * pool.length)]; used.add(id);
+    out.push({ ex: id, sets: 3, ...repsFor(id) });
+  }
+  return out;
 }
 
 /* ---------- history & metrics ---------- */
@@ -426,7 +456,7 @@ function nudgeViewport() { if (S.sheet) return; const y = window.scrollY; window
 window.addEventListener('pageshow', () => setTimeout(nudgeViewport, 60));
 window.addEventListener('orientationchange', () => setTimeout(nudgeViewport, 300));
 /* ---------- render: shell ---------- */
-const VIEWS = { today: () => vToday(), session: () => vSession(), progress: () => vProgress(), plan: () => vPlan(), gyms: () => vGyms(), settings: () => vSettings(), choose: () => vChoose() };
+const VIEWS = { today: () => vToday(), session: () => vSession(), progress: () => vProgress(), plan: () => vPlan(), gyms: () => vGyms(), settings: () => vSettings(), choose: () => vChoose(), workout: () => vWorkout(), build: () => vBuild() };
 function render() {
   if (!S.data || !S.data.programme) { S.view = configured() ? 'loading' : 'settings'; }
   const app = $('#app');
@@ -548,7 +578,7 @@ function cardioFor(sd) {
   }
   return { items, rest: rest.join(' · ') };
 }
-const dayLabel = (sd) => { if (!sd) return ''; if (sd.sid) return SHORT[sd.sid] || sd.sid; const c = cardioFor(sd).items[0]; return (c && SPORT_LABEL[c.sport]) || 'Rest'; };
+const dayLabel = (sd) => { if (!sd) return ''; if (sd.sid) return SHORT[sd.sid] || (sd.sid.startsWith('my-') ? 'Own' : sd.sid); const c = cardioFor(sd).items[0]; return (c && SPORT_LABEL[c.sport]) || 'Rest'; };
 /* ---------- cardio from intervals.icu (cardio.json, built by train-data/tools/intervals_import.py; COROS syncs there) ---------- */
 const acts = () => (S.data.cardio && Array.isArray(S.data.cardio.activities) ? S.data.cardio.activities : []);
 const actsOn = (k) => acts().filter((x) => x.date === k && x.sport !== 'strength');   // strength is logged in the app itself
@@ -798,12 +828,12 @@ function vToday() {
     const swaps = items.filter((x) => x.r.swapped).length;
     const isDone = doneLogs.some((l) => l.sid === sid);
     const tag = S.pick && S.pick !== planned ? '<span class="tag amb">YOUR PICK</span>' : ap ? `<span class="tag auto">AUTO ${isToday ? 'TODAY' : esc(DOW[sel.getDay()].slice(0, 3).toUpperCase())}</span>` : sd && sd.sid ? `<span class="tag acc">PLANNED ${isToday ? 'TODAY' : esc(DOW[sel.getDay()].slice(0, 3).toUpperCase())}</span>` : '<span class="tag">UP NEXT</span>';
-    h += `<div class="card"><div class="hero"><div class="row" style="gap:6px;flex-wrap:wrap">${tag}<span class="tag">${s.minutes} MIN</span>${isDone ? '<span class="tag acc">DONE</span>' : ''}</div><h2>${esc(s.name)}</h2><div class="small mute" style="font-size:14px">${esc(s.label)}${s.quick ? ` · ${s.blocks[0].items.length} exercises × ${s.blocks[0].items[0] ? s.blocks[0].items[0].sets : 2} rounds · ${s.focus === 'snack' ? 'changes daily' : '10 s between, 45 s after each round'}` : (P().rotation || []).includes(sid) ? ` · ${doneThisBlock()} of 3 done this roster block` : ''}</div>${S.pick && S.pick !== planned ? '' : extra}</div>
+    h += `<div class="card"><div class="hero"><div class="row" style="gap:6px;flex-wrap:wrap">${tag}<span class="tag">${s.minutes} MIN</span>${isDone ? '<span class="tag acc">DONE</span>' : ''}</div><h2><button class="titlebtn" data-a="view" data-s="${sid}" aria-label="View ${esc(s.name)}">${esc(s.name)} <span class="mute">${ic('chev', 18)}</span></button></h2><div class="small mute" style="font-size:14px">${esc(s.label)}${s.quick ? ` · ${s.blocks[0].items.length} exercises × ${s.blocks[0].items[0] ? s.blocks[0].items[0].sets : 2} rounds · ${s.focus === 'snack' ? 'changes daily' : '10 s between, 45 s after each round'}` : (P().rotation || []).includes(sid) ? ` · ${doneThisBlock()} of 3 done this roster block` : ''}</div>${S.pick && S.pick !== planned ? '' : extra}</div>
       ${dutyRow(sel)}
       <button class="loc" data-a="go" data-v="gyms">${ic('pin', 18, 2.2, 'style="color:var(--accent)"')}<span class="grow" style="font-size:15px;font-weight:600">${esc(g.name)} <span class="mute" style="font-weight:400">· ${g.unset ? '<span class="warn">equipment not set</span>' : swaps ? swaps + ' swap' + (swaps > 1 ? 's' : '') : 'no swaps'}</span></span><span class="mute">${ic('chev', 16)}</span></button>
       <ol class="exlist">${blocks.join('')}</ol>
       ${s.quick ? `<div style="padding:0 12px"><button class="btn ghost sm" data-a="genQuick" data-f="${s.focus}" data-keep="1">${ic('swap', 16)}Shuffle exercises</button></div>` : ''}
-      <div class="btn-wrap"><button class="btn" data-a="start" data-s="${sid}">${playIc}${S.active ? 'Start new session' : isDone ? 'Do it again' : 'Start session'}</button>${isDone ? '' : `<button class="movebtn" data-a="moveSheet" data-d="${ymd(sel)}" data-s="${sid}">${ic('cal', 16)} Move to another day</button>`}</div></div>`;
+      <div class="btn-wrap"><button class="btn" data-a="start" data-s="${sid}">${playIc}${S.active ? 'Start new session' : isDone ? 'Do it again' : 'Start session'}</button>${isDone ? '' : `${sid === planned ? `<button class="movebtn" data-a="moveSheet" data-d="${ymd(sel)}" data-s="${sid}">${ic('cal', 16)} Move to another day</button>` : `<button class="movebtn" data-a="planSheet" data-s="${sid}">${ic('cal', 16)} Add to a day</button>`}`}</div></div>`;
   }
 
   h += cardioCards(cx.items, ymd(sel));
@@ -818,6 +848,75 @@ function vToday() {
   h += `<div id="status">${statusLine()}</div></div></div>`;
   return h;
 }
+
+/* ---------- view: one workout, and the builder for your own ---------- */
+const backHead = (title, sub) => `<div class="shead" style="margin-bottom:12px"><button class="iconbtn" data-a="back" aria-label="Back">${ic('back', 20)}</button><div class="mid" style="align-items:flex-start;padding-left:8px"><b style="font-size:22px">${title}</b><span class="small mute">${sub}</span></div></div>`;
+function vWorkout() {
+  const s = session(S.viewSid);
+  if (!s) return `<div class="view">${backHead('Workout', 'Not found')}</div>`;
+  const g = gym();
+  const rows = s.blocks.flatMap((b) => b.items.map((it) => {
+    const r = resolve(s.id, it, g), ex = EX(r.ex), last = lastFor(r.ex);
+    const note = !hasEquip(ex, g) ? `Needs ${missingFor(ex, g).join(', ').toLowerCase()}` : r.swapped && r.why ? `Swapped · ${r.why}` : '';
+    return `<div class="card pad wrow"><span class="k ${b.power ? 'p' : ''}">${esc(it.slot)}</span><div class="grow"><b>${esc(ex.name)}</b>${note ? `<span class="small amb">${esc(note)}</span>` : ''}${ex.cue ? `<span class="small mute">${esc(ex.cue)}</span>` : ''}${last ? `<span class="small mute">Last: ${esc(last.sets.map((x) => setText(r.ex, x, true)).join(', '))}</span>` : ''}</div><span class="t">${it.sets} × ${esc(it.target)}</span></div>`;
+  }));
+  return `<div class="view">${backHead(esc(s.name), `${esc(s.label)} · ${s.minutes} min · ${esc(g.name)}`)}
+    <div class="stack" style="gap:8px">${rows.join('')}</div>
+    <div class="stack" style="gap:8px;margin-top:16px">
+      <button class="btn" data-a="start" data-s="${s.id}">${playIc}Start session</button>
+      <button class="btn ghost" data-a="choose" data-s="${s.id}">Use for this day</button>
+      ${s.quick ? '' : `<button class="btn ghost" data-a="planSheet" data-s="${s.id}">${ic('cal', 16)} Add to a day</button>`}
+      ${s.mine ? `<button class="btn ghost" data-a="editWorkout" data-s="${s.id}">${ic('edit', 16)} Edit</button><button class="btn danger sm" data-a="deleteWorkout" data-s="${s.id}">${S.confirmDelete === s.id ? 'Tap again to delete' : 'Delete workout'}</button>` : ''}
+    </div></div>`;
+}
+function vPlanSheet(sid) {
+  const t0 = today0(), rows = [];
+  for (let i = 0; i < 14; i++) {
+    const d = new Date(t0); d.setDate(t0.getDate() + i);
+    const p = dayPlan(d), has = p && p.sid, lbl = has ? (session(p.sid) || {}).name || p.sid : dayLabel(p) || 'Free';
+    rows.push(`<button class="opt" data-a="planTo" data-d="${ymd(d)}" data-s="${sid}"><span style="width:112px;flex:0 0 auto;font-weight:600">${i === 0 ? 'Today' : i === 1 ? 'Tomorrow' : dayName(d)}</span><span class="grow"><span style="display:block">${esc(lbl)}</span>${has ? '<span class="small amb">replaces it</span>' : ''}</span>${dutyTag(d)}</button>`);
+  }
+  return `${sheetHead(esc((session(sid) || {}).name || sid), 'Add to a day')}${rows.join('')}`;
+}
+const BUILD_FOCUS = [['full', 'Full body'], ['upper', 'Upper'], ['lower', 'Lower'], ['core', 'Core & carry']];
+function newDraft(w) {
+  return w ? { id: w.id, name: w.name, items: w.items.map((x) => ({ ...x })), equip: [...(gym().equip || [])], focus: 'full', count: w.items.length }
+    : { id: null, name: '', items: [], equip: [...(gym().equip || [])], focus: 'full', count: 5 };
+}
+const mini = (a, extra, label, val) => `<div class="stepper"><button data-a="${a}" ${extra} data-d="-1" aria-label="Fewer ${label}">−</button><span class="val"><b>${val}</b><small>${label.toUpperCase()}</small></span><button data-a="${a}" ${extra} data-d="1" aria-label="More ${label}">+</button></div>`;
+function vBuild() {
+  const d = S.draft || (S.draft = newDraft());
+  const rows = d.items.map((it, i) => {
+    const t = EX(it.ex).type;
+    return `<div class="card pad bitem"><div class="row" style="justify-content:space-between;gap:8px"><b class="grow">${esc(EX(it.ex).name)}</b><button class="iconbtn sm" data-a="draftRemove" data-i="${i}" aria-label="Remove ${esc(EX(it.ex).name)}">${ic('x', 16)}</button></div>
+      <div class="steppers">${mini('draftSets', `data-i="${i}"`, 'sets', it.sets)}${mini('draftReps', `data-i="${i}"`, t === 'time' ? 'seconds' : t === 'carry' ? 'metres' : 'reps', targetText(it.ex, it))}</div></div>`;
+  }).join('');
+  return `<div class="view">${backHead(d.id ? 'Edit workout' : 'Create a workout', d.items.length ? `${d.items.length} exercise${d.items.length > 1 ? 's' : ''} · about ${estMinutes(d.items)} min` : 'Add exercises or make a random one')}
+    <div class="field"><input id="wName" data-draftname value="${esc(d.name)}" placeholder="Workout name" maxlength="40" aria-label="Workout name"></div>
+    <div class="card pad" style="margin-top:12px"><div class="label acc">Random workout</div>
+      <div class="small mute" style="margin:8px 0 6px">Equipment from</div>
+      <div class="chips">${gyms().filter((x) => !x.archived).map((x) => `<button class="pill" data-a="draftGym" data-g="${esc(x.id)}">${esc(x.airport ? x.airport : x.name)}</button>`).join('')}<button class="pill" data-a="draftGym" data-g="">Bodyweight only</button></div>
+      <div class="small mute" style="margin:12px 0 6px">What you have</div>
+      <div class="wrapchips">${EQUIP.map(([k, l]) => `<button class="pill ${d.equip.includes(k) ? 'on' : ''}" data-a="draftEquip" data-e="${k}" aria-pressed="${d.equip.includes(k)}">${l}</button>`).join('')}</div>
+      <div class="small mute" style="margin:12px 0 6px">Focus</div>
+      <div class="chips">${BUILD_FOCUS.map(([k, l]) => `<button class="pill ${d.focus === k ? 'on' : ''}" data-a="draftFocus" data-f="${k}">${l}</button>`).join('')}</div>
+      <div class="steppers one" style="margin:12px 0">${mini('draftCount', '', 'exercises', d.count)}</div>
+      <button class="btn ghost" data-a="draftRandom">${ic('swap', 16)} ${d.items.length ? 'Randomise again (replaces list)' : 'Make a random workout'}</button></div>
+    <div class="stack" style="gap:8px;margin-top:12px">${rows}
+      <button class="btn ghost" data-a="draftAddSheet">${ic('plus', 16)} Add an exercise</button>
+      <button class="btn" data-a="draftSave">Save workout</button></div></div>`;
+}
+const addResults = (q) => {
+  const all = P().exercises; q = (q || '').trim().toLowerCase();
+  return Object.keys(all).filter((id) => all[id].name.toLowerCase().includes(q)).sort((a, b) => all[a].name.localeCompare(all[b].name))
+    .map((id) => `<button class="opt" data-a="draftAdd" data-x="${esc(id)}"><span class="grow">${esc(all[id].name)}</span></button>`).join('') || '<div class="small mute" style="padding:8px 0">No match – add it as your own below.</div>';
+};
+const vAddExSheet = () => `${sheetHead('Added to the end of your workout', 'Add an exercise')}
+  <div class="field"><input id="addSearch" data-addsearch placeholder="Search or type your own" aria-label="Search exercises"></div>
+  <button class="btn ghost sm" data-a="draftAddCustom" style="margin:8px 0 12px">Add what I typed as my own exercise</button>
+  <div id="addResults">${addResults('')}</div>`;
+function draftChanged() { save('draft'); render(); }
+function draftPush(id) { S.draft.items.push({ ex: id, sets: 3, ...repsFor(id) }); closeSheet(); draftChanged(); }
 
 /* ---------- workout ---------- */
 function buildSteps(items) {
@@ -1106,10 +1205,12 @@ function vChoose() {
   const g = gym();
   const card = (s) => {
     const names = s.blocks.flatMap((b) => b.items.map((it) => EX(resolve(s.id, it, g).ex).name));
-    return `<button class="pickcard" data-a="choose" data-s="${s.id}"><span class="row" style="justify-content:space-between;width:100%"><span class="label acc">${esc(s.label)}</span><span class="small mute">${s.minutes} min</span></span><span class="pc-t">${esc(s.name)}</span><span class="small mute" style="line-height:1.4">${esc(names.slice(0, 5).join(' · '))}${names.length > 5 ? ` +${names.length - 5}` : ''}</span></button>`;
+    return `<button class="pickcard" data-a="view" data-s="${s.id}"><span class="row" style="justify-content:space-between;width:100%"><span class="label acc">${esc(s.label)}</span><span class="small mute">${s.minutes} min</span></span><span class="pc-t">${esc(s.name)}</span><span class="small mute" style="line-height:1.4">${esc(names.slice(0, 5).join(' · '))}${names.length > 5 ? ` +${names.length - 5}` : ''}</span></button>`;
   };
   const quick = Object.entries(GEN).filter(([k]) => k !== 'snack').map(([k, v]) => `<button class="quickbtn" data-a="genQuick" data-f="${k}"><b>${esc(v.name)}</b><span>10 min</span></button>`).join('');
   return `<div class="view"><div class="shead" style="margin-bottom:12px"><button class="iconbtn" data-a="back" aria-label="Back">${ic('back', 20)}</button><div class="mid" style="align-items:flex-start;padding-left:8px"><b style="font-size:22px">Choose a workout</b><span class="small mute">${ic('pin', 12, 2.4)} ${esc(g.name)}</span></div></div>
+    <button class="btn" data-a="newWorkout" style="margin-bottom:18px">${ic('plus', 18)} Create a workout</button>
+    ${myWorkouts().length ? `<div class="label" style="margin:4px 4px 10px">My workouts</div><div class="stack" style="gap:10px;margin-bottom:22px">${myWorkouts().map((w) => card(mySession(w))).join('')}</div>` : ''}
     <div class="label" style="margin:4px 4px 10px">Your programme</div>
     <div class="stack" style="gap:10px">${P().sessions.map((s) => card(session(s.id))).join('')}</div>
     <div class="label" style="margin:22px 4px 6px">Quick 10-minute workout</div>
@@ -1369,7 +1470,7 @@ function vSettings() {
 /* ---------- sheet & toast ---------- */
 function openSheet(kind, arg) { S.sheet = { kind, arg }; renderSheet(); $('#sheet').scrollTop = 0; document.documentElement.classList.add('locked'); $('#sheet').classList.add('on'); $('#scrim').classList.add('on'); }
 const sheetHead = (sub, title, mb = 12) => `<div class="row" style="justify-content:space-between;margin-bottom:${mb}px"><div><div class="small mute">${sub}</div><h3>${title}</h3></div><button class="iconbtn" data-a="closeSheet" aria-label="Close">${ic('x', 18)}</button></div>`;
-const SHEETS = { move: (a) => vMoveSheet(a), sessGym: () => vSessGymSheet(), swap: (a) => vSwapSheet(a), finish: () => vFinishSheet(), lift: (a) => vLiftSheet(a), log: (a) => vLogSheet(a), body: () => vBodySheet(), gym: (a) => vGymSheet(a), recovery: (a) => vRecoverySheet(a), hrv: (a) => vHrvSheet(a) };
+const SHEETS = { plan: (a) => vPlanSheet(a), addEx: () => vAddExSheet(), move: (a) => vMoveSheet(a), sessGym: () => vSessGymSheet(), swap: (a) => vSwapSheet(a), finish: () => vFinishSheet(), lift: (a) => vLiftSheet(a), log: (a) => vLogSheet(a), body: () => vBodySheet(), gym: (a) => vGymSheet(a), recovery: (a) => vRecoverySheet(a), hrv: (a) => vHrvSheet(a) };
 function renderSheet() {
   if (!S.sheet) return; const { kind, arg } = S.sheet;
   $('#sheet').innerHTML = '<div class="grab-zone" aria-hidden="true"><div class="grab"></div></div>' + (SHEETS[kind] ? SHEETS[kind](arg) : '');
@@ -1383,7 +1484,46 @@ const A = {
   back() { S.stack = S.stack || []; let to = S.stack.pop(); while (to === S.view) to = S.stack.pop(); S.view = to || 'today'; S.editing = null; render(); toTop(); },
   go(d) { S.stack = S.stack || []; if (['today', 'progress', 'plan'].includes(d.v)) S.stack = []; else if (d.v !== S.view) S.stack.push(S.view); S.view = d.v; S.editing = null; render(); toTop(); },
   pick(d) { S.pick = d.s || null; render(); },
-  choose(d) { S.pick = d.s; S.view = 'today'; render(); toTop(); },
+  choose(d) { S.pick = d.s; S.stack = []; S.view = 'today'; render(); toTop(); },
+  view(d) { S.viewSid = d.s; S.confirmDelete = null; A.go({ v: 'workout' }); },
+  planSheet(d) { openSheet('plan', d.s); },
+  planTo(d) {
+    const days = { [d.d]: { sid: d.s, moved: null } };
+    S.data.schedule = applyPatch(S.data.schedule, days); save('data'); invalidate(); enqueue({ kind: 'patch', name: 'schedule', days });
+    closeSheet(); S.pick = null; S.stack = []; S.view = 'today'; A.selDay({ d: d.d }); toTop(); toast('Added to ' + dayName(parseD(d.d)));
+  },
+  newWorkout() { if (!S.draft || S.draft.id) { S.draft = newDraft(); save('draft'); } A.go({ v: 'build' }); },
+  editWorkout(d) { S.draft = newDraft(myWorkouts().find((w) => w.id === d.s)); save('draft'); A.go({ v: 'build' }); },
+  deleteWorkout(d) {
+    if (S.confirmDelete !== d.s) { S.confirmDelete = d.s; render(); return; }
+    saveWorkouts(myWorkouts(true).map((w) => (w.id === d.s ? { ...w, deleted: true } : w)));
+    S.confirmDelete = null; if (S.pick === d.s) S.pick = null; A.back(); toast('Workout deleted');
+  },
+  draftGym(d) { S.draft.equip = d.g ? [...(gym(d.g).equip || [])] : []; draftChanged(); },
+  draftEquip(d) { const e = S.draft.equip, i = e.indexOf(d.e); if (i < 0) e.push(d.e); else e.splice(i, 1); draftChanged(); },
+  draftFocus(d) { S.draft.focus = d.f; draftChanged(); },
+  draftCount(d) { S.draft.count = Math.max(1, Math.min(10, S.draft.count + +d.d)); draftChanged(); },
+  draftRandom() {
+    const x = S.draft, items = randomItems(x.focus, x.equip, x.count);
+    if (!items.length) { toast('Nothing fits that equipment'); return; }
+    x.items = items; draftChanged(); if (items.length < x.count) toast(`Only ${items.length} exercises fit that equipment`);
+  },
+  draftSets(d) { const it = S.draft.items[+d.i]; it.sets = Math.max(1, Math.min(10, it.sets + +d.d)); draftChanged(); },
+  draftReps(d) { const it = S.draft.items[+d.i], t = EX(it.ex).type, step = t === 'time' || t === 'carry' ? 5 : 1, by = Math.max(step - it.lo, step * +d.d); it.lo += by; it.hi += by; draftChanged(); },
+  draftRemove(d) { S.draft.items.splice(+d.i, 1); draftChanged(); },
+  draftAddSheet() { openSheet('addEx'); },
+  draftAdd(d) { draftPush(d.x); },
+  draftAddCustom() { const v = (($('#addSearch') || {}).value || '').trim(); if (!v) { toast('Type an exercise name'); return; } draftPush('custom:' + v.slice(0, 60)); },
+  draftSave() {
+    const x = S.draft;
+    if (!x.items.length) { toast('Add an exercise first'); return; }
+    const id = x.id || 'my-' + uid(), name = x.name.trim() || 'My workout';
+    const w = { id, name, items: x.items };
+    const list = myWorkouts(true);
+    saveWorkouts(x.id ? list.map((y) => (y.id === id ? w : y)) : [...list, w]);
+    if (x.id) { let changed = false; for (const g of gyms()) for (const k of Object.keys(g.swaps || {})) if (k.startsWith(id + ':')) { delete g.swaps[k]; changed = true; } if (changed) saveGyms(); } // slots may have moved
+    S.draft = null; save('draft'); S.viewSid = id; S.stack = ['today', 'choose']; S.view = 'workout'; render(); toTop(); toast('Workout saved');
+  },
   genQuick(d) { if (d.f === 'snack') { const keep = S.gen; generate('snack'); S.gen = keep; LS.set('gen', keep); S.snackShuffle = { ...(S.lastGen), id: 'snack', key: 'snack-' + ymd(today0()) + '-' + gym().id }; S.pick = 'snack'; } else S.pick = generate(d.f); S.view = 'today'; if (d.keep) { const y = window.scrollY; render(); window.scrollTo(0, y); } else { render(); toTop(); } },
   selDay(d) { const t = today0(), p = parseD(d.d); S.selDay = d.d === ymd(t) ? null : d.d; S.pick = null; S.weekOff = Math.round((weekStart(p) - weekStart(t)) / (7 * DAY)); S.monthOff = (p.getFullYear() - t.getFullYear()) * 12 + p.getMonth() - t.getMonth(); render(); },
   recSheet(d) { openSheet('recovery', d.d); },
@@ -1478,6 +1618,11 @@ document.addEventListener('change', (e) => {
   const el = e.target; if (!el.dataset || !el.dataset.in || !S.active) return;
   const s = S.active.items[+el.dataset.i].sets[+el.dataset.r]; const v = num(el.value);
   s[el.dataset.in] = isNaN(v) ? null : Math.max(0, el.dataset.in === 'kg' ? toKg(v) : v); save('active');
+});
+document.addEventListener('input', (e) => {
+  const el = e.target; if (!el.dataset) return;
+  if (el.dataset.draftname != null && S.draft) { S.draft.name = el.value; save('draft'); }
+  if (el.dataset.addsearch != null) { const box = $('#addResults'); if (box) box.innerHTML = addResults(el.value); }
 });
 document.addEventListener('input', (e) => { const el = e.target; if (el.dataset && el.dataset.search != null) { const box = $('#exResults'); if (box) box.innerHTML = searchResults(+el.dataset.search, el.value); } });
 document.addEventListener('focusin', (e) => { if (e.target.dataset && e.target.dataset.in) setTimeout(() => e.target.select(), 0); });
@@ -1576,7 +1721,7 @@ document.addEventListener('click', (e) => { if (performance.now() < swallowUntil
 })();
 
 (function backSwipe() {
-  const BACKABLE = ['choose', 'gyms', 'settings', 'session'];
+  const BACKABLE = ['choose', 'workout', 'build', 'gyms', 'settings', 'session'];
 
   let x0 = null, y0 = 0, dx = 0, dy = 0, mode = null, el = null;
   document.addEventListener('touchstart', (e) => {
